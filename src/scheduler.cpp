@@ -13,7 +13,7 @@ using namespace std;
 
 namespace KernelSim {
 
-extern ProcesoCola globalProcessQueue;
+extern ProcesoCola globalCola;
 
 // Estado global de ejecución del sistema y del motor
 atomic<bool> systemRunning(true);
@@ -35,14 +35,14 @@ static int activePID = -1;
 static string currentSegmentLabel = "";
 static int currentSegmentStart = 0;
 
-void setAlgorithm(Algorithm algo, int quantum) {
-    globalProcessQueue.lockQueue();
+void setAlgoritmo(Algorithm algo, int quantum) {
+    globalCola.lockCola();
     currentAlgorithm = algo;
     if (algo == Algorithm::RR) {
         rrQuantum = (quantum > 0) ? quantum : 2;
         currentQuantumUsed = 0;
     }
-    globalProcessQueue.unlockQueue();
+    globalCola.unlockCola();
 }
 
 void setSpeed(int ms_per_tick) {
@@ -51,11 +51,11 @@ void setSpeed(int ms_per_tick) {
     }
 }
 
-void startSimulation() {
+void startSimulacion() {
     engineActive.store(true);
 }
 
-void pauseSimulation() {
+void pauseSimulacion() {
     engineActive.store(false);
 }
 
@@ -88,11 +88,11 @@ static PCB* selectNextSRTF(const vector<PCB*>& all) {
     for (PCB* p : all) {
         if (!p) continue;
         if ((p->state == ProcessState::READY || p->state == ProcessState::RUNNING) &&
-            p->remaining_time > 0) {
+            p->remaining_burst > 0) {
             if (!best ||
-                p->remaining_time < best->remaining_time ||
-                (p->remaining_time == best->remaining_time && p->arrival_time < best->arrival_time) ||
-                (p->remaining_time == best->remaining_time && p->arrival_time == best->arrival_time && p->pid < best->pid)) {
+                p->remaining_burst < best->remaining_burst ||
+                (p->remaining_burst == best->remaining_burst && p->arrival_time < best->arrival_time) ||
+                (p->remaining_burst == best->remaining_burst && p->arrival_time == best->arrival_time && p->pid < best->pid)) {
                 best = p;
             }
         }
@@ -117,8 +117,8 @@ void* runSchedulerThread(void* arg) {
             continue;
         }
 
-        globalProcessQueue.lockQueue();
-        vector<PCB*> all = globalProcessQueue.getAllProcesses();
+        globalCola.lockCola();
+        vector<PCB*> all = globalCola.getAllProcesos();
 
         int tickBefore = clockTicks;
 
@@ -149,11 +149,11 @@ void* runSchedulerThread(void* arg) {
 
             // Si el proceso previo sigue ejecutándose y no agotó su quantum ni terminó
             if (prev && prev->state == ProcessState::RUNNING &&
-                prev->remaining_time > 0 && currentQuantumUsed < rrQuantum) {
+                prev->remaining_burst > 0 && currentQuantumUsed < rrQuantum) {
                 selected = prev;
             } else {
                 // Si agotó quantum o se cambió de proceso, devolver a READY al final de la cola
-                if (prev && prev->state == ProcessState::RUNNING && prev->remaining_time > 0) {
+                if (prev && prev->state == ProcessState::RUNNING && prev->remaining_burst > 0) {
                     prev->state = ProcessState::READY;
                     if (find(rrQueue.begin(), rrQueue.end(), prev->pid) == rrQueue.end()) {
                         rrQueue.push_back(prev->pid);
@@ -165,7 +165,7 @@ void* runSchedulerThread(void* arg) {
                     int nextId = rrQueue.front();
                     rrQueue.pop_front();
                     PCB* candidate = findPCB(all, nextId);
-                    if (candidate && candidate->state == ProcessState::READY && candidate->remaining_time > 0) {
+                    if (candidate && candidate->state == ProcessState::READY && candidate->remaining_burst > 0) {
                         selected = candidate;
                         break;
                     }
@@ -175,9 +175,9 @@ void* runSchedulerThread(void* arg) {
             PCB* best = selectNextSRTF(all);
             PCB* prev = (activePID != -1) ? findPCB(all, activePID) : nullptr;
 
-            if (prev && prev->state == ProcessState::RUNNING && prev->remaining_time > 0 && best && best != prev) {
+            if (prev && prev->state == ProcessState::RUNNING && prev->remaining_burst > 0 && best && best != prev) {
                 // Desapropiación inmediata si llega/existe uno con menor ráfaga restante
-                if (best->remaining_time < prev->remaining_time) {
+                if (best->remaining_burst < prev->remaining_burst) {
                     prev->state = ProcessState::READY;
                     selected = best;
                 } else {
@@ -209,7 +209,7 @@ void* runSchedulerThread(void* arg) {
 
             updateGanttLabel(selected->name, tickBefore);
 
-            selected->remaining_time -= 1;
+            selected->remaining_burst -= 1;
             currentQuantumUsed += 1;
             cpuBusyTicks += 1;
 
@@ -225,8 +225,8 @@ void* runSchedulerThread(void* arg) {
             int tickAfter = clockTicks;
 
             // Verificar finalización del proceso
-            if (selected->remaining_time <= 0) {
-                selected->remaining_time = 0;
+            if (selected->remaining_burst <= 0) {
+                selected->remaining_burst = 0;
                 selected->state = ProcessState::TERMINATED;
                 selected->turnaround_time = tickAfter - selected->arrival_time;
                 if (selected->turnaround_time < 0) selected->turnaround_time = 0;
@@ -259,13 +259,13 @@ void* runSchedulerThread(void* arg) {
             closeCurrentGanttSegment(clockTicks);
         }
 
-        globalProcessQueue.unlockQueue();
+        globalCola.unlockCola();
     }
 
     // Cerrar cualquier segmento abierto de Gantt al salir
-    globalProcessQueue.lockQueue();
+    globalCola.lockCola();
     closeCurrentGanttSegment(clockTicks);
-    globalProcessQueue.unlockQueue();
+    globalCola.unlockCola();
 
     return nullptr;
 }

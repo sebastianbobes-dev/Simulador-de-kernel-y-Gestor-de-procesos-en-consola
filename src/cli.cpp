@@ -1,8 +1,9 @@
-#include "../include/hilo_CLI.h"
-#include "../include/pcb.h"
-#include "../include/cola.h"
-#include "../include/scheduler.h"
-#include "../include/loader.h"
+#include "hilo_CLI.h"
+#include "pcb.h"
+#include "cola.h"
+#include "scheduler.h"
+#include "loader.h"
+#include "mmu.h"
 #include <iostream>
 #include <iomanip>
 #include <sstream>
@@ -16,7 +17,7 @@ using namespace std;
 namespace KernelSim {
 
 // Variables globales compartidas con cola.cpp / scheduler.cpp
-extern ProcesoCola globalProcessQueue;
+extern ProcesoCola globalCola;
 extern int nextPID;
 extern atomic<bool> systemRunning;
 extern atomic<bool> engineActive;
@@ -48,23 +49,26 @@ static bool parseIntStrict(const string& str, int& outValue) {
 //tabla de comandos disponibles
 static void printHelp() {
     cout << "\n--- COMANDOS DISPONIBLES ---\n"
-         << "  create <nombre> <burst> [prioridad]   Crea un proceso (prioridad 1-5, defecto 3)\n"
-         << "  load <archivo>                        Carga procesos por lotes desde un archivo\n"
-         << "  ps                                    Muestra la tabla de procesos actual\n"
-         << "  pcb <PID>                             Muestra el detalle del PCB indicado\n"
-         << "  set_sched <algoritmo> [quantum]       Configura RR o SRTF (quantum defecto 2)\n"
-         << "  set_speed <ms_por_tick>               Ajusta retardo por tick en ms (50 a 5000)\n"
-         << "  start                                 Inicia o reanuda la simulación de CPU\n"
-         << "  pause                                 Pausa el reloj simulado de la CPU\n"
-         << "  gantt                                 Muestra el diagrama de Gantt acumulado\n"
-         << "  stats                                 Muestra métricas globales del sistema\n"
-         << "  help                                  Muestra esta ayuda\n"
-         << "  exit                                  Detiene hilos, libera memoria y sale\n\n";
-}
+         << "  create <nombre> <burst> <tam_kb> [prio]   Crea un proceso (prio 1-5, defecto 3)\n"
+         << "  load <archivo>                            Carga por lotes (NOMBRE,BURST,PRIO,ARRIVAL,TAM_KB)\n"
+         << "  ps                                        Tabla de procesos\n"
+         << "  pcb <PID>                                 Detalle del PCB\n"
+         << "  set_sched <RR|SRTF> [quantum]             Configura planificador (quantum defecto 2)\n"
+         << "  set_speed <ms_por_tick>                   Velocidad del reloj (50-5000 ms)\n"
+         << "  set_repl <FIFO|LRU>                       Politica de reemplazo de paginas\n"
+         << "  start / pause                             Inicia / pausa el motor de CPU\n"
+         << "  gantt                                     Diagrama de Gantt acumulado\n"
+         << "  stats                                     Metricas globales\n"
+         << "  mem                                       Mapa fisico de la RAM (8 marcos)\n"
+         << "  pagetable <PID>                           Tabla de paginas del proceso\n"
+         << "  pagefaults                                Historial de page faults / reemplazos\n"
+         << "  help                                      Esta ayuda\n"
+         << "  exit                                      Detiene el sistema y sale\n\n";
+} 
 
 // pantalla de procesos
 static void printProcessTable() {
-    vector<PCB*> list = globalProcessQueue.getAllProcesses();
+    vector<PCB*> list = globalCola.getAllProcesos();
 
     cout << "\n"
          << left << setw(6)  << "PID"
@@ -84,7 +88,7 @@ static void printProcessTable() {
         cout << left << setw(6)  << p->pid
              << left << setw(15) << p->name
              << left << setw(12) << stateToString(p->state)
-             << left << setw(16) << (to_string(p->remaining_time) + "s")
+             << left << setw(16) << (to_string(p->remaining_burst) + "s")
              << left << setw(10) << p->priority << "\n";
     }
     cout << "\n";
@@ -92,7 +96,7 @@ static void printProcessTable() {
 
 // pantalla de detalle de un PCB
 static void printPCBDetail(int pid) {
-    PCB* p = globalProcessQueue.getProcessByPID(pid);
+    PCB* p = globalCola.getProcesoByPID(pid);
     if (!p) {
         cout << "[ERROR DE PARAMETRO]: No existe un proceso con PID " << pid << ".\n";
         return;
@@ -107,7 +111,7 @@ static void printPCBDetail(int pid) {
          << "Prioridad           : " << p->priority << "\n"
          << "Tiempo de Llegada   : " << p->arrival_time << " ticks\n"
          << "Rafaga Inicial      : " << p->burst_time << " ticks\n"
-         << "Rafaga Restante     : " << p->remaining_time << " ticks\n"
+         << "Rafaga Restante     : " << p->remaining_burst << " ticks\n"
          << "Tiempo de Espera    : " << p->waiting_time << " ticks\n";
 
     if (p->state == ProcessState::TERMINATED) {
@@ -123,6 +127,110 @@ static void printPCBDetail(int pid) {
     }
     cout << "========================================\n\n";
 }
+
+static void printMemoryMap() {
+    vector<Frame> snap = globalMMU.getRamSnapshot();
+    cout << "\nMAPA DE MEMORIA PRINCIPAL (64 KB / 8 Marcos de 8 KB)\n"
+         << "Politica de Reemplazo: " << globalMMU.getPolicyName()
+         << " | Conjunto Residente: 3 marcos\n"
+         << "==================================================\n";
+
+    for (int i = 0; i < 4; ++i) {
+        const Frame& L = snap[i];
+        const Frame& R = snap[i + 4];
+        ostringstream lc, rc;
+        if (L.is_free) lc << "[FREE]";
+        else lc << "[PID " << L.owner_pid << " - Pag " << L.loaded_page << "]";
+        if (R.is_free) rc << "[FREE]";
+        else rc << "[PID " << R.owner_pid << " - Pag " << R.loaded_page << "]";
+        cout << "Marco 0" << L.frame_id << " : " << left << setw(24) << lc.str()
+             << "Marco 0" << R.frame_id << " : " << rc.str() << "\n";
+    }
+
+    int occupied = 0;
+    for (const Frame& f : snap) if (!f.is_free) occupied++;
+    double pct = (occupied * 100.0) / TOTAL_FRAMES;
+    cout << "==================================================\n"
+         << "Marcos Ocupados: " << occupied << " / " << TOTAL_FRAMES
+         << " (" << fixed << setprecision(2) << pct << "%)\n\n";
+}
+
+static void printPageTable(int pid) {
+    ProcessMemoryInfo info;
+    if (!globalMMU.getProcessMemorySnapshot(pid, info)) {
+        cout << "[ERROR DE PARAMETRO]: No existe informacion de memoria para PID "
+             << pid << ".\n";
+        return;
+    }
+    cout << "\nTABLA DE PAGINAS - PID " << info.pid << " (" << info.process_name << ")\n"
+         << "Tamano: " << info.size_kb << " KB | Paginas totales: " << info.total_pages << "\n"
+         << "==================================================\n"
+         << left << setw(10) << "Pag.Log"
+         << left << setw(10) << "Marco"
+         << left << setw(8)  << "Pres."
+         << left << setw(12) << "TickCarga"
+         << left << setw(12) << "UltimoAcceso" << "\n"
+         << string(52, '-') << "\n";
+
+    for (const PageTableEntry& e : info.page_table) {
+        string marco = (e.frame_number >= 0) ? to_string(e.frame_number) : "-";
+        string pres  = e.present ? "1" : "0";
+        string carga = (e.load_tick >= 0)        ? to_string(e.load_tick)        : "-";
+        string uso   = (e.last_access_tick >= 0) ? to_string(e.last_access_tick) : "-";
+        cout << left << setw(10) << e.page_number
+             << left << setw(10) << marco
+             << left << setw(8)  << pres
+             << left << setw(12) << carga
+             << left << setw(12) << uso << "\n";
+    }
+
+    cout << "\nSecuencia de referencias generada:\n[";
+    for (size_t i = 0; i < info.ref_string.size(); ++i) {
+        if (i) cout << ", ";
+        cout << info.ref_string[i];
+    }
+    cout << "]\n\n";
+}
+
+static void printPageFaults() {
+    vector<MemoryEvent> hist = globalMMU.getEventHistory();
+    cout << "\nHISTORIAL DE EVENTOS DE MEMORIA\n"
+         << "==================================================\n";
+    if (hist.empty()) {
+        cout << "(Sin eventos registrados aun)\n";
+    } else {
+        cout << left << setw(6)  << "Tick"
+             << left << setw(6)  << "PID"
+             << left << setw(10) << "PagSol"
+             << left << setw(14) << "Tipo"
+             << left << setw(10) << "Marco"
+             << left << setw(10) << "VicPag"
+             << left << setw(10) << "VicMarco" << "\n"
+             << string(66, '-') << "\n";
+        for (const MemoryEvent& e : hist) {
+            const char* tipo = "?";
+            switch (e.type) {
+                case EVENT_PAGE_HIT:            tipo = "HIT";          break;
+                case EVENT_PAGE_FAULT_ALLOC:    tipo = "FAULT_ALLOC";  break;
+                case EVENT_PAGE_FAULT_REPLACE:  tipo = "FAULT_REPL";   break;
+            }
+            string vp = (e.victim_page  >= 0) ? to_string(e.victim_page)  : "-";
+            string vf = (e.victim_frame >= 0) ? to_string(e.victim_frame) : "-";
+            cout << left << setw(6)  << e.tick
+                 << left << setw(6)  << e.pid
+                 << left << setw(10) << e.requested_page
+                 << left << setw(14) << tipo
+                 << left << setw(10) << e.frame_assigned
+                 << left << setw(10) << vp
+                 << left << setw(10) << vf << "\n";
+        }
+    }
+    cout << "==================================================\n"
+         << "Total HITS       : " << globalMMU.getTotalHits()         << "\n"
+         << "Total FAULTS     : " << globalMMU.getTotalFaults()       << "\n"
+         << "Total REPLACEMENT: " << globalMMU.getTotalReplacements() << "\n\n";
+}
+
 
 // Función principal del hilo de la CLI: verifica comandos del usuario y ejecuta acciones correspondientes
 void* runCLIThread(void* arg) {
@@ -158,23 +266,29 @@ void* runCLIThread(void* arg) {
             printHelp();
 
         } else if (cmd == "create") {
-            if (args.size() < 2 || args.size() > 3) {
+            if (args.size() < 3 || args.size() > 4) {
                 cout << "[ERROR DE SINTAXIS]: Cantidad o tipo de parametros invalido. "
-                     << "Uso: create <nombre> <burst> [prioridad]\n";
+                     << "Uso: create <nombre> <burst> <tamaño> [prioridad] \n";
                 continue;
             }
 
             string name = args[0];
             int burst = 0;
             int priority = 3;
+            int size_kb = 8;
 
             if (!parseIntStrict(args[1], burst) || burst <= 0) {
                 cout << "[ERROR DE TIPO]: <burst> debe ser un entero mayor que 0.\n";
                 continue;
             }
 
-            if (args.size() == 3) {
-                if (!parseIntStrict(args[2], priority) || priority < 1 || priority > 5) {
+            if (!parseIntStrict(args[2], size_kb) || size_kb <= 0 || size_kb > 24) {
+                cout << "[ERROR DE PARAMETRO]: <tamaño> debe ser un entero mayor que 0 y menor que 24 KB (3 Marcos).\n";
+                continue;
+            }
+
+            if (args.size() == 4) {
+                if (!parseIntStrict(args[3], priority) || priority < 1 || priority > 5) {
                     cout << "[ERROR DE PARAMETRO]: [prioridad] debe ser un entero entre 1 y 5.\n";
                     continue;
                 }
@@ -182,9 +296,10 @@ void* runCLIThread(void* arg) {
 
             // Si el simulador ya avanzó ticks, arrival_time puede ser clockTicks actual o 0 si aún no inicia
             int arrival = clockTicks;
-            PCB* proc = new PCB(nextPID++, name, burst, priority, arrival);
+            PCB* proc = new PCB(nextPID++, name, burst, size_kb, priority, arrival);
+            KernelSim::globalMMU.registerProcess(proc->pid, proc->name, size_kb, burst);
             proc->state = ProcessState::READY;
-            globalProcessQueue.addProcess(proc);
+            globalCola.addProceso(proc);
 
             cout << "[OK]: Proceso '" << proc->name << "' creado con PID " << proc->pid
                  << " (Burst: " << proc->burst_time << ", Prioridad: " << proc->priority << ").\n";
@@ -229,14 +344,14 @@ void* runCLIThread(void* arg) {
                         continue;
                     }
                 }
-                setAlgorithm(Algorithm::RR, quantum);
+                setAlgoritmo(Algorithm::RR, quantum);
                 cout << "[OK]: Algoritmo configurado a RR (quantum = " << quantum << ").\n";
 
             } else if (args[0] == "SRTF") {
                 if (args.size() == 2) {
                     cout << "[ADVERTENCIA]: SRTF no utiliza quantum; se ignorara el parametro extra.\n";
                 }
-                setAlgorithm(Algorithm::SRTF, 2);
+                setAlgoritmo(Algorithm::SRTF, 2);
                 cout << "[OK]: Algoritmo configurado a SRTF.\n";
 
             } else {
@@ -261,7 +376,7 @@ void* runCLIThread(void* arg) {
                 cout << "[ERROR DE SINTAXIS]: El comando 'start' no recibe argumentos.\n";
                 continue;
             }
-            startSimulation();
+            startSimulacion();
             cout << "[OK]: Motor de CPU iniciado/reanudado.\n";
 
         } else if (cmd == "pause") {
@@ -269,7 +384,7 @@ void* runCLIThread(void* arg) {
                 cout << "[ERROR DE SINTAXIS]: El comando 'pause' no recibe argumentos.\n";
                 continue;
             }
-            pauseSimulation();
+            pauseSimulacion();
             cout << "[OK]: Motor de CPU pausado.\n";
 
         } else if (cmd == "gantt") {
@@ -277,7 +392,7 @@ void* runCLIThread(void* arg) {
                 cout << "[ERROR DE SINTAXIS]: El comando 'gantt' no recibe argumentos.\n";
                 continue;
             }
-            globalProcessQueue.lockQueue();
+            globalCola.lockCola();
             cout << "\nDIAGRAMA DE GANTT (0-" << clockTicks << " ticks):\n";
             if (ganttLog.empty()) {
                 cout << "(Sin ejecuciones registradas aun)\n";
@@ -289,15 +404,15 @@ void* runCLIThread(void* arg) {
                 cout << "\n";
             }
             cout << "\n";
-            globalProcessQueue.unlockQueue();
+            globalCola.unlockCola();
 
         } else if (cmd == "stats") {
             if (!args.empty()) {
                 cout << "[ERROR DE SINTAXIS]: El comando 'stats' no recibe argumentos.\n";
                 continue;
             }
-            globalProcessQueue.lockQueue();
-            vector<PCB*> all = globalProcessQueue.getAllProcesses();
+            globalCola.lockCola();
+            vector<PCB*> all = globalCola.getAllProcesos();
             int total = static_cast<int>(all.size());
             int finished = 0;
             double sumWT = 0.0, sumTAT = 0.0, sumRT = 0.0;
@@ -321,7 +436,7 @@ void* runCLIThread(void* arg) {
             double avgRT = (rtCount > 0) ? (sumRT / rtCount) : 0.0;
             double cpuUsage = (clockTicks > 0) ? (static_cast<double>(cpuBusyTicks) / clockTicks) * 100.0 : 0.0;
             int ticksSnapshot = clockTicks;
-            globalProcessQueue.unlockQueue();
+            globalCola.unlockCola();
 
             cout << "\nESTADISTICAS DEL SISTEMA:\n"
                  << "Procesos Finalizados      : " << finished << "/" << total << "\n"

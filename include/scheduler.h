@@ -3,16 +3,17 @@
 #include <string>
 
 namespace KernelSim{
-    enum class Algoritmo{
+
+    enum class Algorithm{
         RR,     // Round Robin    
         SRTF    // Shortest Remaining Time First
     };
 
-    void setAlgoritmo(Algoritmo algoritmo, int quantum = 2);
+    void setAlgoritmo(Algorithm algoritmo, int quantum = 2);
     void setSpeed(int ms_tick);
-    void startSimualacion();
+    void startSimulacion();
     void pauseSimulacion();
 
-    void* runScheduler(void* arg);
+    void* runSchedulerThread(void* arg);
 }
 #endif // SCHEDULER_H

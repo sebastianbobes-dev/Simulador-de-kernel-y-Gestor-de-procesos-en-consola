@@ -3,23 +3,39 @@
 
 #include <string>
 
+namespace KernelSim {
+
 enum class ProcessState {
-    New,
-    Ready,
-    Running,
-    Terminated
+    NEW,
+    READY,
+    RUNNING,
+    PAUSED_BLOCKED,
+    TERMINATED
 };
 
 struct PCB {
     int pid;
     std::string name;
     ProcessState state;
-    int arrival_time;
-    int initial_burst;
-    int remaining_burst;
     int priority;
-    int first_start_time;
-    int completion_time;
+
+    // tiempos simulados
+    int arrival_time;
+    int burst_time;
+    int remaining_burst; 
+
+    // metricas de rendimiento
+    int waiting_time;
+    int turnaround_time;
+    int response_time;
+    bool has_started;
+
+    PCB(int id, const std::string& n, int burst, int size = 8, int priority = 3, int arrival = 0);
 };
+
+// Conversión enum -> string para despliegue en CLI (retorna español)
+std::string stateToString(ProcessState state);
+
+} // namespace KernelSim
 
 #endif
