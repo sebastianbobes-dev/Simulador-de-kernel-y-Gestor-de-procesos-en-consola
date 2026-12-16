@@ -8,7 +8,7 @@
 namespace KernelSim {
     class ProcesoCola {
         private:
-        std::vector<PCB*> cola;
+        std::vector<PCB*> procesos;
         pthread_mutex_t lock;
 
         public:
@@ -18,9 +18,13 @@ namespace KernelSim {
         void addProceso(PCB* proceso);
         PCB* getProcesoByPID(int pid);
         std::vector<PCB*> getAllProcesos();
+        PCB* getProcesoByPIDLocked(int pid) const;
+        std::vector<PCB*> getAllProcesosLocked() const;
 
         void lockCola();
         void unlockCola();
-    }   
+    };   
 
 }
+
+#endif
