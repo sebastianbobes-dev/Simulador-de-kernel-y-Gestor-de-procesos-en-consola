@@ -2,12 +2,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
-#include <ctime>
+#include <chrono>
+#include <random>
 
 namespace KernelSim {
     
     MMU globalMMU;
-
+    static std::mt19937 rng(std::chrono::steady_clock::now().time_since_epoch().count()); // Generador de números aleatorios para la secuencia de referencias
 
     MMU::MMU()
         : policy(POLICY_FIFO),
@@ -22,11 +23,11 @@ namespace KernelSim {
         }
 
         // Semilla inicial para la secuencia aleatoria de referencias
-        static bool seeded = false;
-        if (!seeded) {
-            std::srand(static_cast<unsigned int>(std::time(nullptr)));
-            seeded = true;
-        }
+        static std::mt19937 rng(
+        static_cast<unsigned int>(
+            std::chrono::high_resolution_clock::now().time_since_epoch().count()) ^
+            std::random_device{}()
+        );
     }
 
     MMU::~MMU() {
@@ -134,7 +135,7 @@ namespace KernelSim {
         // Generar secuencia aleatoria de referencias de longitud igual a burst_time en [0, total_pages - 1]
         info.ref_string.reserve(burst_time);
         for (int i = 0; i < burst_time; ++i) {
-            int ref_page = std::rand() % info.total_pages;
+            int ref_page = static_cast<int>(rng() % static_cast<unsigned int>(info.total_pages));
             info.ref_string.push_back(ref_page);
         }
 

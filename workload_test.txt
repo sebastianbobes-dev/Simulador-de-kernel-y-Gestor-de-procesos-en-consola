@@ -1,4 +1,0 @@
-# NOMBRE, BURST_TIME, PRIORIDAD, ARRIVAL_TIME, TAM_KB
-Job_A, 6, 2, 0, 32
-Job_B, 4, 1, 1, 40
-Job_C, 3, 3, 3, 16
