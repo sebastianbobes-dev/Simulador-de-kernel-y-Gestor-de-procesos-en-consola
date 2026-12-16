@@ -68,7 +68,8 @@ static void printHelp() {
 
 // pantalla de procesos
 static void printProcessTable() {
-    vector<PCB*> list = globalCola.getAllProcesos();
+    globalCola.lockCola();
+    vector<PCB*> list = globalCola.getAllProcesosLocked();
 
     cout << "\n"
          << left << setw(6)  << "PID"
@@ -80,24 +81,27 @@ static void printProcessTable() {
 
     if (list.empty()) {
         cout << "(No hay procesos registrados en el sistema)\n\n";
-        return;
+    } else {
+        for (PCB* p : list) {
+            if (!p) continue;
+            cout << left << setw(6)  << p->pid
+                 << left << setw(15) << p->name
+                 << left << setw(12) << stateToString(p->state)
+                 << left << setw(16) << (to_string(p->remaining_burst) + "s")
+                 << left << setw(10) << p->priority << "\n";
+        }
+        cout << "\n";
     }
 
-    for (PCB* p : list) {
-        if (!p) continue;
-        cout << left << setw(6)  << p->pid
-             << left << setw(15) << p->name
-             << left << setw(12) << stateToString(p->state)
-             << left << setw(16) << (to_string(p->remaining_burst) + "s")
-             << left << setw(10) << p->priority << "\n";
-    }
-    cout << "\n";
+    globalCola.unlockCola();
 }
 
 // pantalla de detalle de un PCB
 static void printPCBDetail(int pid) {
-    PCB* p = globalCola.getProcesoByPID(pid);
+    globalCola.lockCola();
+    PCB* p = globalCola.getProcesoByPIDLocked(pid);
     if (!p) {
+        globalCola.unlockCola();
         cout << "[ERROR DE PARAMETRO]: No existe un proceso con PID " << pid << ".\n";
         return;
     }
@@ -126,6 +130,7 @@ static void printPCBDetail(int pid) {
         cout << "Tiempo de Respuesta : N/A\n";
     }
     cout << "========================================\n\n";
+    globalCola.unlockCola();
 }
 
 static void printMemoryMap() {
@@ -282,8 +287,8 @@ void* runCLIThread(void* arg) {
                 continue;
             }
 
-            if (!parseIntStrict(args[2], size_kb) || size_kb <= 0 || size_kb > 24) {
-                cout << "[ERROR DE PARAMETRO]: <tamaño> debe ser un entero mayor que 0 y menor que 24 KB (3 Marcos).\n";
+            if (!parseIntStrict(args[2], size_kb) || size_kb <= 0) {
+                cout << "[ERROR DE PARAMETRO]: <tam_kb> debe ser un entero mayor que 0.\n";
                 continue;
             }
 
@@ -294,15 +299,23 @@ void* runCLIThread(void* arg) {
                 }
             }
 
-            // Si el simulador ya avanzó ticks, arrival_time puede ser clockTicks actual o 0 si aún no inicia
+            // Si el simulador ya avanzó ticks, arrival_time corresponde al tick actual
+            globalCola.lockCola();
             int arrival = clockTicks;
+            globalCola.unlockCola();
+
             PCB* proc = new PCB(nextPID++, name, burst, size_kb, priority, arrival);
-            KernelSim::globalMMU.registerProcess(proc->pid, proc->name, size_kb, burst);
+            if (!KernelSim::globalMMU.registerProcess(proc->pid, proc->name, size_kb, burst)) {
+                cout << "[ERROR]: No se pudo registrar memoria para el proceso '" << proc->name << "'.\n";
+                delete proc;
+                continue;
+            }
             proc->state = ProcessState::READY;
             globalCola.addProceso(proc);
 
             cout << "[OK]: Proceso '" << proc->name << "' creado con PID " << proc->pid
-                 << " (Burst: " << proc->burst_time << ", Prioridad: " << proc->priority << ").\n";
+                 << " (Burst: " << proc->burst_time << ", Tam: " << size_kb
+                 << " KB, Prioridad: " << proc->priority << ").\n";
 
         } else if (cmd == "load") {
             if (args.size() != 1) {
@@ -412,7 +425,7 @@ void* runCLIThread(void* arg) {
                 continue;
             }
             globalCola.lockCola();
-            vector<PCB*> all = globalCola.getAllProcesos();
+            vector<PCB*> all = globalCola.getAllProcesosLocked();
             int total = static_cast<int>(all.size());
             int finished = 0;
             double sumWT = 0.0, sumTAT = 0.0, sumRT = 0.0;
@@ -444,6 +457,47 @@ void* runCLIThread(void* arg) {
                  << "Tiempo Promedio de Retorno: " << fixed << setprecision(2) << avgTAT << " ticks\n"
                  << "Tiempo de Respuesta Prom. : " << fixed << setprecision(2) << avgRT << " ticks\n"
                  << "Uso de CPU (0-" << ticksSnapshot << " ticks)   : " << fixed << setprecision(1) << cpuUsage << "%\n\n";
+
+        } else if (cmd == "set_repl") {
+            if (args.size() != 1) {
+                cout << "[ERROR DE SINTAXIS]: Uso correcto: set_repl <FIFO|LRU>\n";
+                continue;
+            }
+            if (args[0] == "FIFO") {
+                globalMMU.setReplacementPolicy(POLICY_FIFO);
+                cout << "[OK]: Politica de reemplazo configurada a FIFO.\n";
+            } else if (args[0] == "LRU") {
+                globalMMU.setReplacementPolicy(POLICY_LRU);
+                cout << "[OK]: Politica de reemplazo configurada a LRU.\n";
+            } else {
+                cout << "[ERROR DE PARAMETRO]: Politica no reconocida. Validas: FIFO, LRU.\n";
+            }
+
+        } else if (cmd == "mem") {
+            if (!args.empty()) {
+                cout << "[ERROR DE SINTAXIS]: El comando 'mem' no recibe argumentos.\n";
+                continue;
+            }
+            printMemoryMap();
+
+        } else if (cmd == "pagetable") {
+            if (args.size() != 1) {
+                cout << "[ERROR DE SINTAXIS]: Uso correcto: pagetable <PID>\n";
+                continue;
+            }
+            int pid = 0;
+            if (!parseIntStrict(args[0], pid) || pid <= 0) {
+                cout << "[ERROR DE TIPO]: El PID debe ser un numero entero positivo.\n";
+                continue;
+            }
+            printPageTable(pid);
+
+        } else if (cmd == "pagefaults") {
+            if (!args.empty()) {
+                cout << "[ERROR DE SINTAXIS]: El comando 'pagefaults' no recibe argumentos.\n";
+                continue;
+            }
+            printPageFaults();
 
         } else if (cmd == "exit") {
             if (!args.empty()) {

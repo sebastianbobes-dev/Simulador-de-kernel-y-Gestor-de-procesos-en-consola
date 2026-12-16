@@ -26,24 +26,33 @@ namespace KernelSim{
         unlockCola();
     }
 
-    //buscqueda de un proceso por su PID
-    PCB* ProcesoCola::getProcesoByPID(int pid) {
-        lockCola();
-        PCB* encontrado = nullptr;
+    //busqueda de un proceso por su PID (asume que lockCola() ya fue adquirido)
+    PCB* ProcesoCola::getProcesoByPIDLocked(int pid) const {
         for (PCB* proceso : procesos) {
-            if (proceso->pid == pid) {
-                encontrado = proceso;
-                break;
+            if (proceso && proceso->pid == pid) {
+                return proceso;
             }
         }
+        return nullptr; // Retorna nullptr si no se encuentra el proceso
+    }
+
+    //busqueda de un proceso por su PID
+    PCB* ProcesoCola::getProcesoByPID(int pid) {
+        lockCola();
+        PCB* encontrado = getProcesoByPIDLocked(pid);
         unlockCola();
-        return encontrado; // Retorna nullptr si no se encuentra el proceso
+        return encontrado;
+    }
+
+    //retorna una copia de los punteros (asume que lockCola() ya fue adquirido)
+    vector<PCB*> ProcesoCola::getAllProcesosLocked() const {
+        return procesos;
     }
 
     //retorna una copia de los punteros para el comando ps
     vector<PCB*> ProcesoCola::getAllProcesos() {
         lockCola();
-        vector<PCB*> copiaCola = procesos; // Copia de la cola para evitar problemas de concurrencia
+        vector<PCB*> copiaCola = getAllProcesosLocked(); // Copia de la cola para evitar problemas de concurrencia
         unlockCola();
         return copiaCola;
     }

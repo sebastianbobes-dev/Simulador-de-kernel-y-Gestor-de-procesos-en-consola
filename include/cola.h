@@ -18,6 +18,8 @@ namespace KernelSim {
         void addProceso(PCB* proceso);
         PCB* getProcesoByPID(int pid);
         std::vector<PCB*> getAllProcesos();
+        PCB* getProcesoByPIDLocked(int pid) const;
+        std::vector<PCB*> getAllProcesosLocked() const;
 
         void lockCola();
         void unlockCola();

@@ -85,11 +85,12 @@ namespace KernelSim {
         int total_faults;
         int total_replacements;
 
-        pthread_mutex_t mmu_mutex; //mutex para proteger el acceso a la MMU
+        mutable pthread_mutex_t mmu_mutex; //mutex para proteger el acceso a la MMU
 
         // helpers: sirven para divivir la logica de la MMU en funciones mas pequeñas y legibles
         int findFreeFrameLocked() const; //busca un frame libre en la RAM
         int selectVictimFrameLocked(ProcessMemoryInfo& proc_mem) const; //selecciona un frame a reemplazar segun la politica de reemplazo
+        int selectGlobalVictimFrameLocked() const; //respaldo si la RAM global esta llena y el proceso no tiene marcos propios
         
         public:
         MMU();

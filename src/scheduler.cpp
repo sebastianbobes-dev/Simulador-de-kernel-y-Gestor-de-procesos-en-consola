@@ -1,6 +1,7 @@
 #include "../include/scheduler.h"
 #include "../include/pcb.h"
 #include "../include/cola.h"
+#include "../include/mmu.h"
 #include <vector>
 #include <string>
 #include <atomic>
@@ -27,7 +28,7 @@ vector<string> ganttLog;
 // Configuración interna del planificador
 static Algorithm currentAlgorithm = Algorithm::RR;
 static int rrQuantum = 2;
-static int tickDelayMs = 1000;
+static atomic<int> tickDelayMs(1000);
 
 // Estado interno del ciclo de ejecución actual
 static int currentQuantumUsed = 0;
@@ -47,7 +48,7 @@ void setAlgoritmo(Algorithm algo, int quantum) {
 
 void setSpeed(int ms_per_tick) {
     if (ms_per_tick >= 50 && ms_per_tick <= 5000) {
-        tickDelayMs = ms_per_tick;
+        tickDelayMs.store(ms_per_tick);
     }
 }
 
@@ -111,14 +112,14 @@ void* runSchedulerThread(void* arg) {
         }
 
         // Retardo real equivalente a 1 tick de CPU
-        this_thread::sleep_for(chrono::milliseconds(tickDelayMs));
+        this_thread::sleep_for(chrono::milliseconds(tickDelayMs.load()));
 
         if (!engineActive.load() || !systemRunning.load()) {
             continue;
         }
 
         globalCola.lockCola();
-        vector<PCB*> all = globalCola.getAllProcesos();
+        vector<PCB*> all = globalCola.getAllProcesosLocked();
 
         int tickBefore = clockTicks;
 
@@ -152,7 +153,7 @@ void* runSchedulerThread(void* arg) {
                 prev->remaining_burst > 0 && currentQuantumUsed < rrQuantum) {
                 selected = prev;
             } else {
-                // Si agotó quantum o se cambió de proceso, devolver a READY al final de la cola
+                // Si agotó quantum o se cambió de proceso, devolver a READY al final de la cola (conserva su memoria en MMU)
                 if (prev && prev->state == ProcessState::RUNNING && prev->remaining_burst > 0) {
                     prev->state = ProcessState::READY;
                     if (find(rrQueue.begin(), rrQueue.end(), prev->pid) == rrQueue.end()) {
@@ -176,7 +177,7 @@ void* runSchedulerThread(void* arg) {
             PCB* prev = (activePID != -1) ? findPCB(all, activePID) : nullptr;
 
             if (prev && prev->state == ProcessState::RUNNING && prev->remaining_burst > 0 && best && best != prev) {
-                // Desapropiación inmediata si llega/existe uno con menor ráfaga restante
+                // Desapropiación inmediata si llega/existe uno con menor ráfaga restante (conserva su memoria en MMU)
                 if (best->remaining_burst < prev->remaining_burst) {
                     prev->state = ProcessState::READY;
                     selected = best;
@@ -209,6 +210,16 @@ void* runSchedulerThread(void* arg) {
 
             updateGanttLabel(selected->name, tickBefore);
 
+            // Consulta síncrona a la MMU antes de descontar la ráfaga del tick actual
+            int stepIndex = selected->burst_time - selected->remaining_burst;
+            ProcessMemoryInfo memInfo;
+            if (globalMMU.getProcessMemorySnapshot(selected->pid, memInfo) &&
+                stepIndex >= 0 && stepIndex < static_cast<int>(memInfo.ref_string.size())) {
+                int requestedPage = memInfo.ref_string[stepIndex];
+                MemoryEvent memEvent;
+                globalMMU.accessPage(selected->pid, requestedPage, tickBefore, memEvent);
+            }
+
             selected->remaining_burst -= 1;
             currentQuantumUsed += 1;
             cpuBusyTicks += 1;
@@ -230,11 +241,13 @@ void* runSchedulerThread(void* arg) {
                 selected->state = ProcessState::TERMINATED;
                 selected->turnaround_time = tickAfter - selected->arrival_time;
                 if (selected->turnaround_time < 0) selected->turnaround_time = 0;
+                globalMMU.releaseProcessMemory(selected->pid);
                 closeCurrentGanttSegment(tickAfter);
                 activePID = -1;
                 currentQuantumUsed = 0;
             } else if (currentAlgorithm == Algorithm::RR && currentQuantumUsed >= rrQuantum) {
                 closeCurrentGanttSegment(tickAfter);
+                // Fin de quantum: vuelve a READY conservando tabla de páginas y marcos asignados
                 selected->state = ProcessState::READY;
                 if (find(rrQueue.begin(), rrQueue.end(), selected->pid) == rrQueue.end()) {
                     rrQueue.push_back(selected->pid);

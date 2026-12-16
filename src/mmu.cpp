@@ -48,11 +48,17 @@ namespace KernelSim {
     }
 
     ReplacementPolicy MMU::getReplacementPolicy() const {
-        return policy;
+        pthread_mutex_lock(&mmu_mutex);
+        ReplacementPolicy current = policy;
+        pthread_mutex_unlock(&mmu_mutex);
+        return current;
     }
 
     std::string MMU::getPolicyName() const {
-        return (policy == POLICY_FIFO) ? "FIFO" : "LRU";
+        pthread_mutex_lock(&mmu_mutex);
+        std::string name = (policy == POLICY_FIFO) ? "FIFO" : "LRU";
+        pthread_mutex_unlock(&mmu_mutex);
+        return name;
     }
 
     int MMU::findFreeFrameLocked() const {
@@ -65,22 +71,38 @@ namespace KernelSim {
     }
 
     int MMU::selectVictimFrameLocked(ProcessMemoryInfo& proc_mem) const {
-        if (proc_mem.resident_frames.empty()) {
-            return -1;
-        }
-
-        int victim_frame_id = proc_mem.resident_frames.front();
-        const Frame& initial_frame = ram[victim_frame_id];
-        int best_metric = (policy == POLICY_FIFO) ? initial_frame.load_tick
-                                                : initial_frame.last_access_tick;
+        int victim_frame_id = -1;
+        int best_metric = 0;
 
         // Evalúa únicamente los marcos residentes del propio proceso (reemplazo local)
         for (int frame_id : proc_mem.resident_frames) {
+            if (frame_id < 0 || frame_id >= TOTAL_FRAMES) {
+                continue;
+            }
             const Frame& f = ram[frame_id];
             int metric = (policy == POLICY_FIFO) ? f.load_tick : f.last_access_tick;
-            if (metric < best_metric) {
+            if (victim_frame_id == -1 || metric < best_metric) {
                 best_metric = metric;
                 victim_frame_id = frame_id;
+            }
+        }
+
+        return victim_frame_id;
+    }
+
+    int MMU::selectGlobalVictimFrameLocked() const {
+        int victim_frame_id = -1;
+        int best_metric = 0;
+
+        // Respaldo solo si el proceso aún no tiene marcos propios y los 8 marcos están ocupados
+        for (const Frame& f : ram) {
+            if (f.is_free) {
+                continue;
+            }
+            int metric = (policy == POLICY_FIFO) ? f.load_tick : f.last_access_tick;
+            if (victim_frame_id == -1 || metric < best_metric) {
+                best_metric = metric;
+                victim_frame_id = f.frame_id;
             }
         }
 
@@ -141,10 +163,12 @@ namespace KernelSim {
             }
             info.resident_frames.clear();
 
-            // Marcar entradas de su tabla de páginas como no presentes
+            // Marcar entradas de su tabla de páginas como no presentes y limpiar tiempos
             for (auto& entry : info.page_table) {
                 entry.frame_number = -1;
                 entry.present = false;
+                entry.load_tick = -1;
+                entry.last_access_tick = -1;
             }
         }
 
@@ -175,7 +199,7 @@ namespace KernelSim {
         out_event.victim_frame = -1;
 
         // Caso 1: Page Hit (P == 1)
-        if (entry.present && entry.frame_number != -1) {
+        if (entry.present && entry.frame_number >= 0 && entry.frame_number < TOTAL_FRAMES) {
             total_hits++;
             entry.last_access_tick = current_tick;
             ram[entry.frame_number].last_access_tick = current_tick;
@@ -189,9 +213,7 @@ namespace KernelSim {
         }
 
         // Caso 2: Page Fault (P == 0)
-        total_faults++;
-
-        // Subcaso 2a: El proceso aún tiene espacio en su conjunto residente (< 3 marcos)
+        // Subcaso 2a: El proceso aún tiene espacio en su conjunto residente (< 3 marcos) y hay marco libre
         if (static_cast<int>(info.resident_frames.size()) < RESIDENT_SET_LIMIT) {
             int free_frame = findFreeFrameLocked();
             if (free_frame != -1) {
@@ -208,6 +230,7 @@ namespace KernelSim {
 
                 info.resident_frames.push_back(free_frame);
 
+                total_faults++;
                 out_event.type = EVENT_PAGE_FAULT_ALLOC;
                 out_event.frame_assigned = free_frame;
                 event_history.push_back(out_event);
@@ -217,17 +240,36 @@ namespace KernelSim {
             }
         }
 
-        // Subcaso 2b: Reemplazo local (FIFO o LRU) cuando el proceso ya tiene 3 marcos
-        // Nota: Si la RAM global no tuviera marcos libres y el proceso tuviera < 3,
-        // aquí también se puede afinar la política para el siguiente commit de Parte 2.
+        // Subcaso 2b: Reemplazo local (FIFO o LRU) entre los marcos del propio proceso
         int victim_frame_id = selectVictimFrameLocked(info);
+        bool global_fallback = false;
+        if (victim_frame_id == -1) {
+            // Respaldo solo si el proceso tenía 0 marcos propios y la RAM global (8 marcos) está llena
+            victim_frame_id = selectGlobalVictimFrameLocked();
+            global_fallback = true;
+        }
+
         if (victim_frame_id != -1) {
             Frame& victim_frame = ram[victim_frame_id];
+            int old_owner_pid = victim_frame.owner_pid;
             int old_page = victim_frame.loaded_page;
 
-            if (old_page >= 0 && old_page < info.total_pages) {
-                info.page_table[old_page].present = false;
-                info.page_table[old_page].frame_number = -1;
+            auto owner_it = process_tables.find(old_owner_pid);
+            if (owner_it != process_tables.end()) {
+                ProcessMemoryInfo& old_owner = owner_it->second;
+                if (old_page >= 0 && old_page < old_owner.total_pages) {
+                    old_owner.page_table[old_page].present = false;
+                    old_owner.page_table[old_page].frame_number = -1;
+                    old_owner.page_table[old_page].load_tick = -1;
+                    old_owner.page_table[old_page].last_access_tick = -1;
+                }
+                if (global_fallback && old_owner_pid != pid) {
+                    old_owner.resident_frames.erase(
+                        std::remove(old_owner.resident_frames.begin(),
+                                    old_owner.resident_frames.end(),
+                                    victim_frame_id),
+                        old_owner.resident_frames.end());
+                }
             }
 
             victim_frame.is_free = false;
@@ -241,6 +283,11 @@ namespace KernelSim {
             entry.load_tick = current_tick;
             entry.last_access_tick = current_tick;
 
+            if (global_fallback) {
+                info.resident_frames.push_back(victim_frame_id);
+            }
+
+            total_faults++;
             total_replacements++;
             out_event.type = EVENT_PAGE_FAULT_REPLACE;
             out_event.frame_assigned = victim_frame_id;
@@ -283,15 +330,24 @@ namespace KernelSim {
     }
 
     int MMU::getTotalHits() const {
-        return total_hits;
+        pthread_mutex_lock(&mmu_mutex);
+        int value = total_hits;
+        pthread_mutex_unlock(&mmu_mutex);
+        return value;
     }
 
     int MMU::getTotalFaults() const {
-        return total_faults;
+        pthread_mutex_lock(&mmu_mutex);
+        int value = total_faults;
+        pthread_mutex_unlock(&mmu_mutex);
+        return value;
     }
 
     int MMU::getTotalReplacements() const {
-        return total_replacements;
+        pthread_mutex_lock(&mmu_mutex);
+        int value = total_replacements;
+        pthread_mutex_unlock(&mmu_mutex);
+        return value;
     }
 
 } // namespace KernelSim  

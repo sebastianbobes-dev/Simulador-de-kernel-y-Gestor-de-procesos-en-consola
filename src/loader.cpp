@@ -91,7 +91,7 @@ bool loadWorkload(const string& filename) {
             }
 
             // Validación de rangos permitidos
-            if (burst <= 0 || prio < 1 || (size_kb <= 0 || size_kb > 24) || prio > 5 || arrival < 0) {
+            if (burst <= 0 || prio < 1 || size_kb <= 0 || prio > 5 || arrival < 0) {
                 cerr << "[Error]: Valores inválidos en la línea " << lineNumber << ": " << cleanLine << endl;
                 continue;
             }
@@ -104,8 +104,12 @@ bool loadWorkload(const string& filename) {
                 delete newProcess;
                 continue;
             }
-            
-            newProcess->state = ProcessState::READY;
+
+            globalCola.lockCola();
+            int currentTick = clockTicks;
+            globalCola.unlockCola();
+
+            newProcess->state = (arrival <= currentTick) ? ProcessState::READY : ProcessState::NEW;
             globalCola.addProceso(newProcess);
             loadedCount++;
         } else {

@@ -10,7 +10,7 @@ using namespace KernelSim;
 
 int main() {
     cout << "==========================================================" << endl;
-    cout << "  Simulador de Kernel y Gestor de Procesos (Fase I)      " << endl;
+    cout << "  Simulador de Kernel y Gestor de Procesos (Fase II)     " << endl;
     cout << "  Sistemas Operativos - UCAB                              " << endl;
     cout << "==========================================================" << endl;
     cout << "[INFO]: Iniciando motor del kernel y concurrencia por hilos..." << endl << endl;
